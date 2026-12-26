@@ -275,3 +275,25 @@ if (installWizard) {
     });
   });
 }
+
+// Live active MCSOA app users widget (only shown when strictly > 5 active users)
+(async function loadActiveUsersWidget() {
+  const widget = document.getElementById('live-users-widget');
+  const countEl = document.getElementById('live-users-count');
+  if (!widget || !countEl) return;
+
+  try {
+    const res = await fetch('/api/active-users', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const count = Number(data?.activeUsers ?? 0);
+    if (data?.ok && Number.isFinite(count) && count > 5) {
+      countEl.textContent = count.toLocaleString();
+      widget.hidden = false;
+    } else {
+      widget.hidden = true;
+    }
+  } catch {
+    widget.hidden = true;
+  }
+})();

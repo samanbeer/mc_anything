@@ -212,6 +212,52 @@ a.btn-copy:hover {
   margin-bottom: 18px;
 }
 
+.live-users-pill[hidden] {
+  display: none;
+}
+
+.live-users-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 14px;
+  margin-bottom: 18px;
+  border-radius: 999px;
+  background: rgba(43, 209, 59, 0.14);
+  border: 1px solid rgba(59, 224, 76, 0.42);
+  color: #e6f9e8;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.live-users-pill strong {
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  color: #5ef06d;
+}
+
+.live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #3be04c;
+  box-shadow: 0 0 0 0 rgba(59, 224, 76, 0.65);
+  animation: live-pulse 2s infinite;
+  flex-shrink: 0;
+}
+
+@keyframes live-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(59, 224, 76, 0.65);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(59, 224, 76, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(59, 224, 76, 0);
+  }
+}
+
 .hero-lead {
   font-size: 17.5px;
   line-height: 1.62;
