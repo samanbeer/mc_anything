@@ -12,6 +12,7 @@ import type {
   SoftwareId,
   SoftwareInfo,
   SoftwareVersion,
+  StorageBreakdown,
   SystemStats,
   TelemetryResponse,
   TunnelInfo,
@@ -427,6 +428,23 @@ export const api = {
     request<{ enabled: boolean }>('/api/system/telemetry-settings', {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
+    }),
+
+  // Storage Manager
+  getStorageBreakdown: () => request<StorageBreakdown>('/api/system/storage'),
+  deleteJavaRuntime: (name: string) =>
+    request<{ ok: boolean }>(
+      `/api/system/storage/runtime/${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    ),
+  deleteStorageBackup: (serverId: string, filename: string) =>
+    request<{ ok: boolean }>(
+      `/api/system/storage/backup/${encodeURIComponent(serverId)}/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
+  clearBackendCache: () =>
+    request<{ ok: boolean; freedBytes: number }>('/api/system/storage/clear-cache', {
+      method: 'POST',
     }),
 };
 

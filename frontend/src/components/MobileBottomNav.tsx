@@ -2,6 +2,7 @@ import {
   Activity,
   Layers,
   Power,
+  Settings,
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
@@ -18,6 +19,9 @@ export function MobileBottomNav({
   hasServer,
   onSelectTab,
 }: MobileBottomNavProps) {
+  const isAndroidApp =
+    typeof window !== 'undefined' && Boolean(window.McsoaAndroid?.isAndroidApp?.());
+
   const items: Array<{
     id: NavTab;
     label: string;
@@ -29,6 +33,9 @@ export function MobileBottomNav({
     { id: 'options', label: 'Options', icon: <SlidersHorizontal size={19} />, requiresServer: true },
     { id: 'content', label: 'Content', icon: <Layers size={19} />, requiresServer: true },
     { id: 'taskmanager', label: 'Stats', icon: <Activity size={19} /> },
+    ...(isAndroidApp
+      ? [{ id: 'appsettings' as NavTab, label: 'App', icon: <Settings size={19} /> }]
+      : []),
   ];
 
   return (

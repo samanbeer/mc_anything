@@ -13,9 +13,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -52,6 +54,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
 
 /**
  * Main UI Process (`com.mcsoa.app`).
@@ -341,7 +345,7 @@ class MainActivity : AppCompatActivity() {
                 // Immediately show main menu and attach background service silently (adopts running instance)
                 overlayContainer.visibility = View.GONE
                 webViewContainer.visibility = View.VISIBLE
-                btnNativeSettings.visibility = View.VISIBLE
+                btnNativeSettings.visibility = View.GONE
                 attachWebViewIfNeeded(localUrl)
                 val intent = Intent(this@MainActivity, McsoaDaemonService::class.java).apply {
                     action = DaemonContract.ACTION_START
@@ -363,7 +367,7 @@ class MainActivity : AppCompatActivity() {
             DaemonState.RUNNING -> {
                 overlayContainer.visibility = View.GONE
                 webViewContainer.visibility = View.VISIBLE
-                btnNativeSettings.visibility = View.VISIBLE
+                btnNativeSettings.visibility = View.GONE
                 attachWebViewIfNeeded(lastLoadedUrl ?: localUrl)
             }
             DaemonState.STARTING, DaemonState.STOPPING -> {
@@ -411,6 +415,7 @@ class MainActivity : AppCompatActivity() {
         tvErrorLog.visibility = View.VISIBLE
         btnRetryStart.visibility = View.VISIBLE
         btnViewLogs.visibility = View.VISIBLE
+        btnNativeSettings.visibility = View.VISIBLE
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -431,6 +436,7 @@ class MainActivity : AppCompatActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
             }
+            addJavascriptInterface(McsoaAndroidBridge(), "McsoaAndroid")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val uri = request?.url ?: return false
@@ -850,6 +856,205 @@ class MainActivity : AppCompatActivity() {
             ) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    private fun dirSizeSafe(root: File, excludePaths: Set<String> = emptySet()): Long {
+        if (!root.exists()) return 0L
+        var total = 0L
+        val stack = ArrayDeque<File>()
+        stack.add(root)
+        val skipDirs = setOf("proc", "sys", "dev")
+        val rootfsAbs = AppConfig.rootfsDir(this).absolutePath
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            val abs = cur.absolutePath
+            if (abs in excludePaths) continue
+            // Never descend into chroot virtual mounts (/proc, /sys, /dev)
+            if (cur.parent == rootfsAbs && cur.name in skipDirs) continue
+            // Skip symlinks to avoid double-counting or escaping rootfs
+            val isSymlink = try {
+                cur.absoluteFile.canonicalPath != cur.absoluteFile.path &&
+                    cur.parentFile?.canonicalPath?.let { "$it/${cur.name}" != cur.canonicalPath } == true
+            } catch (_: Exception) {
+                true
+            }
+            if (isSymlink) continue
+            if (cur.isFile) {
+                total += cur.length()
+            } else if (cur.isDirectory) {
+                cur.listFiles()?.forEach { child -> stack.add(child) }
+            }
+        }
+        return total
+    }
+
+    inner class McsoaAndroidBridge {
+
+        @JavascriptInterface
+        fun isAndroidApp(): Boolean = true
+
+        @JavascriptInterface
+        fun getAppInfoJson(): String {
+            val cfg = AppConfig.load(this@MainActivity)
+            val coreVer = AppConfig.readInstalledCoreVersion(this@MainActivity)
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val batteryAllowed = pm.isIgnoringBatteryOptimizations(packageName)
+            val notifAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+            val installUnknownAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+            val rootGranted = if (cfg.mode == ExecutionMode.ROOT_CHROOT) {
+                runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            } else {
+                false
+            }
+
+            val statFs = StatFs(filesDir.absolutePath)
+            val systemTotalBytes = statFs.totalBytes
+            val systemFreeBytes = statFs.availableBytes
+
+            val rootfsDir = AppConfig.rootfsDir(this@MainActivity)
+            val mcsoaDataDir = File(AppConfig.mcsoaAppDir(this@MainActivity), "data")
+            val rootfsBytes = dirSizeSafe(rootfsDir, excludePaths = setOf(mcsoaDataDir.absolutePath))
+            val cacheBytes = dirSizeSafe(cacheDir)
+            val mcsoaTotalBytes = dirSizeSafe(filesDir) + cacheBytes
+
+            val perms = JSONObject().apply {
+                put("notifications", notifAllowed)
+                put("batteryOptimization", batteryAllowed)
+                put("installUnknownApps", installUnknownAllowed)
+                put("rootAccess", rootGranted)
+            }
+            val storage = JSONObject().apply {
+                put("systemTotalBytes", systemTotalBytes)
+                put("systemFreeBytes", systemFreeBytes)
+                put("mcsoaTotalBytes", mcsoaTotalBytes)
+                put("rootfsBytes", rootfsBytes)
+                put("cacheBytes", cacheBytes)
+            }
+            return JSONObject().apply {
+                put("appVersion", BuildConfig.VERSION_NAME)
+                put("appVersionCode", BuildConfig.VERSION_CODE)
+                put("coreVersion", coreVer)
+                put("mode", cfg.mode.id)
+                put("modeLabel", cfg.mode.label)
+                put("isRootMode", cfg.mode == ExecutionMode.ROOT_CHROOT)
+                put("permissions", perms)
+                put("storage", storage)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun requestPermission(type: String) {
+            runOnUiThread {
+                when (type) {
+                    "notifications" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            if (ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                Toast.makeText(this@MainActivity, "Notifications are already enabled.", Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            runCatching {
+                                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                })
+                            }
+                        }
+                    }
+                    "battery" -> ensureBatteryOptimizationExempt(forcePrompt = true)
+                    "install_unknown" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            runCatching {
+                                startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    "root" -> {
+                        verifyRootBeforeAction(
+                            onGranted = {
+                                Toast.makeText(this@MainActivity, "Root access verified.", Toast.LENGTH_SHORT).show()
+                            },
+                            onFallbackToProot = {}
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun switchExecutionMode() {
+            runOnUiThread { toggleExecutionMode() }
+        }
+
+        @JavascriptInterface
+        fun checkForUpdates() {
+            runOnUiThread { checkForUpdatesIfNeeded(force = true) }
+        }
+
+        @JavascriptInterface
+        fun showAppLogs() {
+            runOnUiThread { showLogsDialog() }
+        }
+
+        @JavascriptInterface
+        fun restartMcsoa() {
+            runOnUiThread { restartDaemonService() }
+        }
+
+        @JavascriptInterface
+        fun stopMcsoa() {
+            runOnUiThread {
+                stopDaemonService()
+                finish()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearAndroidCache(): String {
+            val before = dirSizeSafe(cacheDir)
+            // Clean downloaded update archives and cache files; preserve active proot_tmp if in use
+            File(cacheDir, "updates").deleteRecursively()
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.name == "proot_tmp") {
+                    // Only remove files older than 5 minutes inside proot_tmp
+                    val cutoff = System.currentTimeMillis() - 5 * 60_000L
+                    f.listFiles()?.forEach { tmp ->
+                        if (tmp.lastModified() < cutoff) tmp.deleteRecursively()
+                    }
+                } else {
+                    f.deleteRecursively()
+                }
+            }
+            runOnUiThread {
+                runCatching { webView?.clearCache(true) }
+            }
+            val after = dirSizeSafe(cacheDir)
+            val freed = (before - after).coerceAtLeast(0L)
+            return JSONObject().apply {
+                put("ok", true)
+                put("freedBytes", freed)
+            }.toString()
         }
     }
 }

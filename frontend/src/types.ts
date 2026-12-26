@@ -244,6 +244,82 @@ export interface TunnelInfo {
   error: string | null;
 }
 
+export interface StorageRuntimeItem {
+  name: string;
+  label: string;
+  bytes: number;
+  inUseBy: string[];
+  runningBy: string[];
+}
+
+export interface StorageServerItem {
+  id: string;
+  name: string;
+  software: SoftwareId;
+  version: string;
+  status: ServerStatus;
+  bytes: number;
+}
+
+export interface StorageBackupItem {
+  serverId: string;
+  serverName: string;
+  filename: string;
+  bytes: number;
+  createdAt: string;
+}
+
+export interface StorageBreakdown {
+  runtimes: StorageRuntimeItem[];
+  servers: StorageServerItem[];
+  backups: StorageBackupItem[];
+  runtimesBytes: number;
+  serversBytes: number;
+  backupsBytes: number;
+  cacheBytes: number;
+  totalDataBytes: number;
+}
+
+export interface AndroidAppInfo {
+  appVersion: string;
+  appVersionCode: number;
+  coreVersion: string;
+  mode: string;
+  modeLabel: string;
+  isRootMode: boolean;
+  permissions: {
+    notifications: boolean;
+    batteryOptimization: boolean;
+    installUnknownApps: boolean;
+    rootAccess: boolean;
+  };
+  storage: {
+    systemTotalBytes: number;
+    systemFreeBytes: number;
+    mcsoaTotalBytes: number;
+    rootfsBytes: number;
+    cacheBytes: number;
+  };
+}
+
+export interface McsoaAndroidBridgeApi {
+  isAndroidApp(): boolean;
+  getAppInfoJson(): string;
+  requestPermission(type: 'notifications' | 'battery' | 'install_unknown' | 'root'): void;
+  switchExecutionMode(): void;
+  checkForUpdates(): void;
+  showAppLogs(): void;
+  restartMcsoa(): void;
+  stopMcsoa(): void;
+  clearAndroidCache(): string;
+}
+
+declare global {
+  interface Window {
+    McsoaAndroid?: McsoaAndroidBridgeApi;
+  }
+}
+
 export type NavTab =
   | 'servers'
   | 'server'
@@ -258,7 +334,8 @@ export type NavTab =
   | 'files'
   | 'backups'
   | 'tunnels'
-  | 'taskmanager';
+  | 'taskmanager'
+  | 'appsettings';
 
 export type WsEvent =
   | { type: 'server:status'; serverId: string; state: Partial<ServerView> }

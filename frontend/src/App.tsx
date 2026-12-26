@@ -6,6 +6,7 @@ import { MobileBottomNav } from './components/MobileBottomNav';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AccessPage } from './pages/AccessPage';
+import { AppSettingsPage } from './pages/AppSettingsPage';
 import { BackupsPage } from './pages/BackupsPage';
 import { ConsolePage } from './pages/ConsolePage';
 import { ContentPage } from './pages/ContentPage';
@@ -44,6 +45,7 @@ const VALID_TABS: NavTab[] = [
   'backups',
   'tunnels',
   'taskmanager',
+  'appsettings',
 ];
 
 function tabFromPath(pathname: string): NavTab | null {
@@ -413,6 +415,10 @@ export default function App() {
           onInitTelemetry={handleInitTelemetry}
         />
       );
+    }
+
+    if (activeTab === 'appsettings') {
+      return <AppSettingsPage onServerDeleted={handleDeleted} />;
     }
 
     if (activeTab === 'access') {
