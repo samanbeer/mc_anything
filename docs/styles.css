@@ -1197,7 +1197,17 @@ a.btn-copy-sm:hover {
   }
 }
 
+#snow-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  #snow-canvas {
+    display: none;
+  }
   html {
     scroll-behavior: auto;
   }
