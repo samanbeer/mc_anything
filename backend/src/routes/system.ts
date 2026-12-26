@@ -5,6 +5,7 @@ import {
   getSystemStats,
   getTelemetryHistory,
 } from '../system.js';
+import { isTelemetryEnabled, setTelemetryEnabled } from '../telemetry.js';
 
 export const systemRoutes = new Hono();
 
@@ -19,4 +20,14 @@ systemRoutes.get('/telemetry', (c) => {
     history: getTelemetryHistory(),
     tps: serverManager.getAllTpsHistories(),
   });
+});
+
+systemRoutes.get('/telemetry-settings', (c) => {
+  return c.json({ enabled: isTelemetryEnabled() });
+});
+
+systemRoutes.put('/telemetry-settings', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const enabled = setTelemetryEnabled(Boolean(body.enabled));
+  return c.json({ enabled });
 });

@@ -8,6 +8,8 @@ import { WebSocketServer } from 'ws';
 
 const PUBLIC_PORT = Number(process.env.RELAY_PORT ?? '25565');
 const INTERNAL_WS_PORT = Number(process.env.RELAY_WS_PORT ?? '17878');
+const STATS_PORT = Number(process.env.RELAY_STATS_PORT ?? '17879');
+const STATS_TOKEN = (process.env.RELAY_STATS_TOKEN ?? '').trim();
 const BEDROCK_PORT_START = Number(process.env.RELAY_BEDROCK_START ?? '19132');
 const BEDROCK_PORT_END = Number(process.env.RELAY_BEDROCK_END ?? '19150');
 const BASE_DOMAIN = (process.env.RELAY_DOMAIN ?? 'mcsoa.party').toLowerCase();
@@ -34,6 +36,15 @@ const MAX_CLAIMS_PER_IP = Number(process.env.RELAY_MAX_CLAIMS_PER_IP ?? '3');
 const CLAIMS_FILE =
   process.env.RELAY_CLAIMS_FILE ??
   (fs.existsSync('/opt/mcsoa-relay') ? '/opt/mcsoa-relay/claims.json' : path.resolve('./claims.json'));
+
+// Anonymous App Heartbeat Telemetry Store (no IPs stored, 30-day rolling retention)
+const TELEMETRY_FILE =
+  process.env.RELAY_TELEMETRY_FILE ??
+  (fs.existsSync('/opt/mcsoa-relay') ? '/opt/mcsoa-relay/telemetry.json' : path.resolve('./telemetry.json'));
+const TELEMETRY_ONLINE_WINDOW_MS = 35 * 60 * 1000; // 35 min (clients ping every 15 min)
+const TELEMETRY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_TELEMETRY_INSTANCES = 100_000;
+const HEARTBEAT_RATE_PER_MIN = 20;
 
 const RESERVED_SUBDOMAINS = new Set([
   'relay',
@@ -467,9 +478,332 @@ setInterval(() => {
   }
 }, 30_000);
 
-// 1. Internal HTTP + WebSocket server for MCSOA tunnel clients
+// 1. Anonymous App Heartbeat Telemetry (in-memory + persisted to telemetry.json)
+let telemetryInstances = Object.create(null); // id -> { firstSeen, lastSeen, platform, arch, version, serversTotal, serversRunning, playersOnline }
+let telemetryDaily = Object.create(null); // YYYY-MM-DD -> { ids: string[], peakOnline, peakTunnels }
+let telemetrySaveTimer = null;
+const heartbeatRates = new Map(); // ip -> number[] timestamps
+
+function checkHeartbeatRateLimit(ip) {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  let list = heartbeatRates.get(ip);
+  if (!list) {
+    list = [];
+    heartbeatRates.set(ip, list);
+  }
+  while (list.length > 0 && list[0] < windowStart) list.shift();
+  if (list.length >= HEARTBEAT_RATE_PER_MIN) return false;
+  list.push(now);
+  return true;
+}
+
+function todayKey(ts = Date.now()) {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function loadTelemetry() {
+  try {
+    if (fs.existsSync(TELEMETRY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(TELEMETRY_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.instances && typeof parsed.instances === 'object') {
+          telemetryInstances = Object.assign(Object.create(null), parsed.instances);
+        }
+        if (parsed.daily && typeof parsed.daily === 'object') {
+          telemetryDaily = Object.assign(Object.create(null), parsed.daily);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[relay] Failed to load telemetry.json, starting fresh:', err?.message);
+    telemetryInstances = Object.create(null);
+    telemetryDaily = Object.create(null);
+  }
+  pruneTelemetry();
+}
+
+function scheduleSaveTelemetry() {
+  if (telemetrySaveTimer) return;
+  telemetrySaveTimer = setTimeout(() => {
+    telemetrySaveTimer = null;
+    try {
+      const tmp = `${TELEMETRY_FILE}.tmp`;
+      const payload = JSON.stringify({
+        instances: telemetryInstances,
+        daily: telemetryDaily,
+      });
+      fs.writeFileSync(tmp, payload, 'utf8');
+      fs.renameSync(tmp, TELEMETRY_FILE);
+    } catch (err) {
+      console.warn('[relay] Failed to save telemetry.json:', err?.message);
+    }
+  }, 30_000);
+}
+
+function pruneTelemetry() {
+  const now = Date.now();
+  const cutoff = now - TELEMETRY_RETENTION_MS;
+  let changed = false;
+  for (const [id, rec] of Object.entries(telemetryInstances)) {
+    if (!rec || typeof rec.lastSeen !== 'number' || rec.lastSeen < cutoff) {
+      delete telemetryInstances[id];
+      changed = true;
+    }
+  }
+  const cutoffDate = todayKey(cutoff);
+  for (const date of Object.keys(telemetryDaily)) {
+    if (date < cutoffDate) {
+      delete telemetryDaily[date];
+      changed = true;
+    }
+  }
+  if (changed) scheduleSaveTelemetry();
+}
+
+function updateDailyPeaks(onlineNowCount) {
+  const key = todayKey();
+  if (!telemetryDaily[key]) {
+    telemetryDaily[key] = { ids: [], peakOnline: 0, peakTunnels: 0 };
+  }
+  const day = telemetryDaily[key];
+  if (onlineNowCount > (day.peakOnline ?? 0)) {
+    day.peakOnline = onlineNowCount;
+  }
+  if (tunnels.size > (day.peakTunnels ?? 0)) {
+    day.peakTunnels = tunnels.size;
+  }
+}
+
+function sanitizeShort(val, fallback, maxLen = 32) {
+  const s = String(val ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '')
+    .slice(0, maxLen);
+  return s || fallback;
+}
+
+function clampInt(val, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function recordHeartbeat(body) {
+  if (!body || typeof body !== 'object') return false;
+  const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(rawId)) return false;
+
+  const now = Date.now();
+  const existing = telemetryInstances[rawId];
+  if (!existing && Object.keys(telemetryInstances).length >= MAX_TELEMETRY_INSTANCES) {
+    return false;
+  }
+
+  telemetryInstances[rawId] = {
+    firstSeen: existing?.firstSeen ?? now,
+    lastSeen: now,
+    platform: sanitizeShort(body.platform, 'unknown', 24).toLowerCase(),
+    arch: sanitizeShort(body.arch, 'unknown', 16).toLowerCase(),
+    version: sanitizeShort(body.version, 'unknown', 32),
+    serversTotal: clampInt(body.serversTotal, 0, 100),
+    serversRunning: clampInt(body.serversRunning, 0, 100),
+    playersOnline: clampInt(body.playersOnline, 0, 500),
+  };
+
+  const key = todayKey(now);
+  if (!telemetryDaily[key]) {
+    telemetryDaily[key] = { ids: [], peakOnline: 0, peakTunnels: 0 };
+  }
+  const day = telemetryDaily[key];
+  if (Array.isArray(day.ids) && !day.ids.includes(rawId) && day.ids.length < MAX_TELEMETRY_INSTANCES) {
+    day.ids.push(rawId);
+  }
+
+  // Recompute onlineNow for peak tracking
+  const onlineCutoff = now - TELEMETRY_ONLINE_WINDOW_MS;
+  let onlineNow = 0;
+  for (const rec of Object.values(telemetryInstances)) {
+    if (rec && rec.lastSeen >= onlineCutoff) onlineNow++;
+  }
+  updateDailyPeaks(onlineNow);
+  scheduleSaveTelemetry();
+  return true;
+}
+
+function isValidStatsToken(req) {
+  if (!STATS_TOKEN || STATS_TOKEN.length < 16) return false;
+  const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const header = typeof req.headers['x-stats-token'] === 'string' ? req.headers['x-stats-token'].trim() : '';
+  const candidate = bearer || header;
+  if (!candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(STATS_TOKEN);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function buildStatsPayload() {
+  const now = Date.now();
+  const cutoffOnline = now - TELEMETRY_ONLINE_WINDOW_MS;
+  const cutoff24h = now - 24 * 60 * 60 * 1000;
+  const cutoff7d = now - 7 * 24 * 60 * 60 * 1000;
+  const cutoff30d = now - TELEMETRY_RETENTION_MS;
+
+  let onlineNow = 0;
+  let active24h = 0;
+  let active7d = 0;
+  let active30d = 0;
+  let serversRunningNow = 0;
+  let serversTotalOnline = 0;
+  let playersOnlineNow = 0;
+  const byPlatformOnline = {};
+  const byPlatform24h = {};
+  const byVersionOnline = {};
+
+  for (const rec of Object.values(telemetryInstances)) {
+    if (!rec || typeof rec.lastSeen !== 'number') continue;
+    if (rec.lastSeen >= cutoff30d) active30d++;
+    if (rec.lastSeen >= cutoff7d) active7d++;
+    if (rec.lastSeen >= cutoff24h) {
+      active24h++;
+      byPlatform24h[rec.platform] = (byPlatform24h[rec.platform] ?? 0) + 1;
+    }
+    if (rec.lastSeen >= cutoffOnline) {
+      onlineNow++;
+      serversRunningNow += rec.serversRunning ?? 0;
+      serversTotalOnline += rec.serversTotal ?? 0;
+      playersOnlineNow += rec.playersOnline ?? 0;
+      byPlatformOnline[rec.platform] = (byPlatformOnline[rec.platform] ?? 0) + 1;
+      byVersionOnline[rec.version] = (byVersionOnline[rec.version] ?? 0) + 1;
+    }
+  }
+
+  let activeBedrock = 0;
+  let activeJavaPlayers = 0;
+  let activeBedrockPeers = 0;
+  const tunnelList = [];
+  for (const entry of tunnels.values()) {
+    const javaConns = entry.conns.size;
+    const udpPeers = entry.udpPeerToId ? entry.udpPeerToId.size : 0;
+    if (entry.bedrockPort !== null) activeBedrock++;
+    activeJavaPlayers += javaConns;
+    activeBedrockPeers += udpPeers;
+    tunnelList.push({
+      subdomain: entry.subdomain,
+      connectedAt: entry.connectedAt,
+      javaConnections: javaConns,
+      bedrockPort: entry.bedrockPort,
+      bedrockPeers: udpPeers,
+    });
+  }
+
+  const history = Object.entries(telemetryDaily)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-30)
+    .map(([date, day]) => ({
+      date,
+      activeUsers: Array.isArray(day.ids) ? day.ids.length : 0,
+      peakOnline: day.peakOnline ?? 0,
+      peakTunnels: day.peakTunnels ?? 0,
+    }));
+
+  return {
+    generatedAt: new Date(now).toISOString(),
+    uptimeSeconds: Math.floor(process.uptime()),
+    app: {
+      onlineNow,
+      active24h,
+      active7d,
+      active30d,
+      serversRunningNow,
+      serversTotalOnline,
+      playersOnlineNow,
+      byPlatformOnline,
+      byPlatform24h,
+      byVersionOnline,
+    },
+    tunnels: {
+      active: tunnels.size,
+      maxCapacity: MAX_TUNNELS_GLOBAL,
+      activeBedrock,
+      activeJavaPlayers,
+      activeBedrockPeers,
+      claimedSubdomains: Object.keys(claims).length,
+      list: tunnelList,
+    },
+    history,
+  };
+}
+
+loadTelemetry();
+setInterval(() => {
+  pruneTelemetry();
+  const windowStart = Date.now() - 60_000;
+  for (const [ip, list] of heartbeatRates.entries()) {
+    while (list.length > 0 && list[0] < windowStart) list.shift();
+    if (list.length === 0) heartbeatRates.delete(ip);
+  }
+}, 10 * 60_000);
+
+// 2. Internal HTTP + WebSocket server for MCSOA tunnel clients & heartbeats
 const httpServer = http.createServer((req, res) => {
-  if (req.url === '/health') {
+  const reqPath = (req.url ?? '/').split('?')[0];
+
+  if (req.method === 'POST' && reqPath === '/heartbeat') {
+    const clientIp =
+      loopbackPortToIp.get(req.socket.remotePort) ?? normalizeIp(req.socket.remoteAddress);
+    if (!checkHeartbeatRateLimit(clientIp)) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+
+    let size = 0;
+    const chunks = [];
+    let aborted = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2048) {
+        aborted = true;
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const ok = recordHeartbeat(parsed);
+        res.writeHead(ok ? 204 : 400);
+        res.end();
+      } catch {
+        res.writeHead(400);
+        res.end();
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && reqPath === '/stats') {
+    if (!isValidStatsToken(req)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found\n');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(buildStatsPayload()));
+    return;
+  }
+
+  if (reqPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -583,6 +917,16 @@ wss.on('connection', async (ws, req) => {
     alive: true,
   };
   tunnels.set(subdomain, entry);
+  {
+    const dayKey = todayKey();
+    if (!telemetryDaily[dayKey]) {
+      telemetryDaily[dayKey] = { ids: [], peakOnline: 0, peakTunnels: 0 };
+    }
+    if (tunnels.size > (telemetryDaily[dayKey].peakTunnels ?? 0)) {
+      telemetryDaily[dayKey].peakTunnels = tunnels.size;
+      scheduleSaveTelemetry();
+    }
+  }
 
   if (wantBedrock) {
     const ipCounts = countTunnelsByIp(clientIp);
@@ -706,6 +1050,25 @@ httpServer.listen(INTERNAL_WS_PORT, '127.0.0.1', () => {
   console.log(`[relay] Internal WS server listening on 127.0.0.1:${INTERNAL_WS_PORT}`);
 });
 
+// 2b. Private loopback-only Stats HTTP server for local mcsoa.party website backend (never exposed publicly)
+const statsServer = http.createServer((req, res) => {
+  const reqPath = (req.url ?? '/').split('?')[0];
+  if (req.method === 'GET' && (reqPath === '/stats' || reqPath === '/')) {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(buildStatsPayload()));
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not found' }));
+});
+
+statsServer.listen(STATS_PORT, '127.0.0.1', () => {
+  console.log(`[relay] Private stats server listening on 127.0.0.1:${STATS_PORT}/stats`);
+});
+
 // 2. Public TCP Multiplexer on Port 25565 (Minecraft Java + WS Tunnel)
 const tcpServer = net.createServer((socket) => {
   const clientIp = normalizeIp(socket.remoteAddress);
@@ -753,7 +1116,7 @@ const tcpServer = net.createServer((socket) => {
 
     if (headerBuf.length >= 4) {
       const prefix = headerBuf.subarray(0, 4).toString('ascii');
-      if (prefix === 'GET ' || prefix === 'HEAD') {
+      if (prefix === 'GET ' || prefix === 'HEAD' || prefix === 'POST') {
         routed = true;
         releasePending();
         clearTimeout(timeout);

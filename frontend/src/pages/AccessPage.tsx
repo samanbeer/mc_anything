@@ -1,4 +1,4 @@
-import { KeyRound, Plus, Shield, Trash2, Wifi } from 'lucide-react';
+import { Activity, KeyRound, Plus, Shield, Trash2, Wifi } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { AuthUser } from '../types';
@@ -10,6 +10,7 @@ interface AccessPageProps {
 export function AccessPage({ onLoginRequired }: AccessPageProps) {
   const [enabled, setEnabled] = useState(false);
   const [allowLanAccess, setAllowLanAccess] = useState(true);
+  const [telemetryEnabled, setTelemetryEnabled] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
   const [lanIp, setLanIp] = useState('');
   const [users, setUsers] = useState<AuthUser[]>([]);
@@ -20,9 +21,13 @@ export function AccessPage({ onLoginRequired }: AccessPageProps) {
 
   const load = async () => {
     try {
-      const res = await api.listUsers();
+      const [res, telRes] = await Promise.all([
+        api.listUsers(),
+        api.getTelemetrySettings().catch(() => ({ enabled: true })),
+      ]);
       setEnabled(res.enabled);
       setAllowLanAccess(res.allowLanAccess);
+      setTelemetryEnabled(telRes.enabled);
       setIsMobile(res.isMobile);
       setLanIp(res.lanIp);
       setUsers(res.users);
@@ -82,6 +87,16 @@ export function AccessPage({ onLoginRequired }: AccessPageProps) {
     }
   };
 
+  const handleToggleTelemetry = async () => {
+    setError(null);
+    try {
+      const res = await api.setTelemetryEnabled(!telemetryEnabled);
+      setTelemetryEnabled(res.enabled);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleDelete = async (id: string) => {
     if (!window.confirm('Delete this user?')) return;
     try {
@@ -122,7 +137,7 @@ export function AccessPage({ onLoginRequired }: AccessPageProps) {
           />
         </div>
 
-        <div className="option-card">
+        <div className="option-card" style={{ marginBottom: 10 }}>
           <div>
             <div className="option-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Shield size={18} color="#26b832" />
@@ -136,6 +151,23 @@ export function AccessPage({ onLoginRequired }: AccessPageProps) {
             type="button"
             className={`toggle-switch ${enabled ? 'on' : ''}`}
             onClick={() => void handleToggle()}
+          />
+        </div>
+
+        <div className="option-card">
+          <div>
+            <div className="option-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Activity size={18} color={telemetryEnabled ? '#26b832' : '#6b7280'} />
+              Anonymous Usage Statistics
+            </div>
+            <div className="option-desc">
+              Sends an anonymous heartbeat (random ID, platform, version, and running server count — no IPs or server names) to help show live MCSOA adoption stats.
+            </div>
+          </div>
+          <button
+            type="button"
+            className={`toggle-switch ${telemetryEnabled ? 'on' : ''}`}
+            onClick={() => void handleToggleTelemetry()}
           />
         </div>
       </div>

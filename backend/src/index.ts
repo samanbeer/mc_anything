@@ -29,6 +29,7 @@ import {
   getSystemStats,
   startSystemSampler,
 } from './system.js';
+import { startTelemetryHeartbeat } from './telemetry.js';
 import type { WsEvent } from './types.js';
 
 const PORT = Number(process.env.PORT ?? '3000');
@@ -181,6 +182,7 @@ relayClient.initAllFromStore();
 startSystemSampler((stats, point) => {
   broadcastEvent({ type: 'system:stats', stats, point });
 });
+startTelemetryHeartbeat(readCoreVersion);
 
 // Probe system Java on startup (non-blocking)
 void detectSystemJava();

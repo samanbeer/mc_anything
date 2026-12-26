@@ -419,6 +419,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  // Anonymous Usage Telemetry (opt-out)
+  getTelemetrySettings: () =>
+    request<{ enabled: boolean }>('/api/system/telemetry-settings'),
+  setTelemetryEnabled: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/api/system/telemetry-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
 };
 
 export function getWsUrl(): string {
