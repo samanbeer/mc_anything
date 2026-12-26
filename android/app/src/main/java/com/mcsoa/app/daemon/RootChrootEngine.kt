@@ -158,22 +158,27 @@ class RootChrootEngine(
 
         val cleanupScript = """
             ROOTFS="$rootfs"
-            # Kill every process whose root directory points to this chroot
-            for p in /proc/[0-9]*; do
-                pid=${'$'}{p#/proc/}
-                rootlink=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-                if [ "${'$'}rootlink" = "${'$'}ROOTFS" ]; then
-                    kill -TERM "${'$'}pid" 2>/dev/null || true
-                fi
-            done
+            # Kill every process whose root directory points to this chroot OR whose cmdline runs MCSOA
+            kill_mcsoa_procs() {
+                sig="${'$'}1"
+                for p in /proc/[0-9]*; do
+                    pid=${'$'}{p#/proc/}
+                    rootlink=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
+                    if [ "${'$'}rootlink" = "${'$'}ROOTFS" ] || echo "${'$'}rootlink" | grep -Fq "com.mcsoa.app/files/rootfs"; then
+                        kill "-${'$'}sig" "${'$'}pid" 2>/dev/null || true
+                        continue
+                    fi
+                    cmdline=${'$'}(tr '\0' ' ' < "${'$'}p/cmdline" 2>/dev/null || true)
+                    case "${'$'}cmdline" in
+                        *"/opt/mcsoa/start.sh"*|*"/opt/mcsoa/backend/dist/index.js"*|*"backend/dist/index.js"*)
+                            kill "-${'$'}sig" "${'$'}pid" 2>/dev/null || true
+                            ;;
+                    esac
+                done
+            }
+            kill_mcsoa_procs TERM
             sleep 2
-            for p in /proc/[0-9]*; do
-                pid=${'$'}{p#/proc/}
-                rootlink=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-                if [ "${'$'}rootlink" = "${'$'}ROOTFS" ]; then
-                    kill -KILL "${'$'}pid" 2>/dev/null || true
-                fi
-            done
+            kill_mcsoa_procs KILL
             # Clean up any legacy/fallback global mounts in reverse order
             for mp in "${'$'}ROOTFS/dev/pts" "${'$'}ROOTFS/dev" "${'$'}ROOTFS/sys" "${'$'}ROOTFS/proc" "${'$'}ROOTFS"; do
                 i=0

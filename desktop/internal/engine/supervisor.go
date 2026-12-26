@@ -111,14 +111,26 @@ func (s *Supervisor) Start(settings paths.ManagerSettings) error {
 	s.setState("starting", "Starting MCSOA Engine...")
 	s.appendLog(fmt.Sprintf("[MCSOA] Starting engine on port %d...", s.port))
 
-	// If already healthy on port (e.g. lingering instance), attach cleanly
-	if s.probeHealth(s.port) {
-		s.appendLog("[MCSOA] Connected to running MCSOA Engine.")
-		if settings.PreventSleep {
-			platform.SetPreventSleep(true)
+	// If already healthy on port (e.g. lingering instance), verify its Core version before attaching.
+	// If a stale backend is still running after a Core OTA update, shut it down so the new Core starts cleanly.
+	if health, ok := s.fetchHealthInfo(s.port); ok {
+		installed := paths.ReadInstalledCoreVersion()
+		if !health.Stale && (installed == "" || installed == "none" || health.Version == installed) {
+			s.appendLog(fmt.Sprintf("[MCSOA] Connected to running MCSOA Engine (%s).", health.Version))
+			if settings.PreventSleep {
+				platform.SetPreventSleep(true)
+			}
+			s.setState("running", "Online")
+			return nil
 		}
-		s.setState("running", "Online")
-		return nil
+		s.appendLog(fmt.Sprintf("[MCSOA] Stale engine detected (running=%s, installed=%s) — restarting...", health.Version, installed))
+		s.requestBackendShutdown(s.port)
+		for i := 0; i < 16; i++ {
+			time.Sleep(250 * time.Millisecond)
+			if !s.probeHealth(s.port) {
+				break
+			}
+		}
 	}
 
 	bunPath := paths.BunExePath()
@@ -225,6 +237,15 @@ func (s *Supervisor) Stop() {
 	s.appendLog("[MCSOA] Gracefully stopping running Minecraft servers...")
 	s.stopRunningMinecraftServers(port)
 
+	// Ask the backend itself to exit cleanly over loopback (also stops adopted processes where cmd == nil)
+	s.requestBackendShutdown(port)
+	for i := 0; i < 8; i++ {
+		time.Sleep(250 * time.Millisecond)
+		if !s.probeHealth(port) {
+			break
+		}
+	}
+
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
@@ -241,6 +262,39 @@ func (s *Supervisor) streamPipe(r io.Reader) {
 		if line != "" {
 			s.appendLog(line)
 		}
+	}
+}
+
+type healthInfo struct {
+	Version string `json:"version"`
+	Stale   bool   `json:"stale"`
+}
+
+func (s *Supervisor) fetchHealthInfo(port int) (healthInfo, bool) {
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", port))
+	if err != nil {
+		return healthInfo{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return healthInfo{}, false
+	}
+	var info healthInfo
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return healthInfo{Version: "unknown"}, true
+	}
+	return info, true
+}
+
+func (s *Supervisor) requestBackendShutdown(port int) {
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	req, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/api/internal/shutdown", port), nil)
+	if err != nil {
+		return
+	}
+	if resp, err := client.Do(req); err == nil {
+		resp.Body.Close()
 	}
 }
 

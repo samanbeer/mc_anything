@@ -113,7 +113,7 @@ class McsoaDaemonService : Service() {
         super.onDestroy()
     }
 
-    private fun startEngine() {
+    private suspend fun startEngine() {
         val config = AppConfig.load(this)
         activeMode = config.mode
         activePort = config.port
@@ -126,14 +126,42 @@ class McsoaDaemonService : Service() {
         acquireLocks()
 
         // If MCSOA is already running and healthy on this port (e.g. survived an APK update or service restart),
-        // adopt it immediately instead of spawning a duplicate process and hitting EADDRINUSE.
+        // verify it is running the currently installed Core version before adopting it.
+        // If it's a stale lingering process after a Core OTA update, shut it down so the new backend boots cleanly.
         val healthUrl = "http://127.0.0.1:$activePort/api/health"
-        if (probeHealth(healthUrl)) {
-            val lanIp = detectLanIp() ?: "127.0.0.1"
-            appendLog("=== Attached to running MCSOA instance on port $activePort ===")
-            updateState(DaemonState.RUNNING, "Online at http://$lanIp:$activePort")
-            startLiveStatsNotificationLoop()
-            return
+        val runningHealth = fetchHealthInfo(healthUrl)
+        if (runningHealth != null) {
+            val installedVer = AppConfig.readInstalledCoreVersion(this)
+            val versionMatches = !runningHealth.stale &&
+                (installedVer == "none" || runningHealth.version == installedVer)
+            if (versionMatches) {
+                val lanIp = detectLanIp() ?: "127.0.0.1"
+                appendLog("=== Attached to running MCSOA instance (${runningHealth.version}) on port $activePort ===")
+                updateState(DaemonState.RUNNING, "Online at http://$lanIp:$activePort")
+                startLiveStatsNotificationLoop()
+                return
+            }
+
+            appendLog(
+                "=== Stale MCSOA backend detected (running=${runningHealth.version}, installed=$installedVer) — restarting ==="
+            )
+            updateState(DaemonState.STARTING, "Restarting updated MCSOA backend...")
+            requestBackendShutdown(activePort)
+            var cleared = false
+            repeat(10) {
+                delay(300)
+                if (!probeHealth(healthUrl)) {
+                    cleared = true
+                    return@repeat
+                }
+            }
+            if (!cleared) {
+                selectedEngine.stop { line -> appendLog(line) }
+                repeat(10) {
+                    delay(300)
+                    if (!probeHealth(healthUrl)) return@repeat
+                }
+            }
         }
 
         updateState(DaemonState.STARTING, "Starting MCSOA...")
@@ -195,7 +223,25 @@ class McsoaDaemonService : Service() {
         // Gracefully stop any running Minecraft servers via MCSOA REST API before killing runtime
         stopRunningMinecraftServers(activePort)
 
-        engine?.stop { line -> appendLog(line) }
+        // Ask the backend process itself to exit cleanly over loopback (works even for adopted processes
+        // or isolated chroot mount namespaces where /proc/<pid>/root matching can miss)
+        requestBackendShutdown(activePort)
+        val healthUrl = "http://127.0.0.1:$activePort/api/health"
+        repeat(8) {
+            delay(250)
+            if (!probeHealth(healthUrl)) return@repeat
+        }
+
+        val activeEng = engine
+        if (activeEng != null) {
+            activeEng.stop { line -> appendLog(line) }
+        } else if (probeHealth(healthUrl)) {
+            val fallbackEngine: RuntimeEngine = when (activeMode) {
+                ExecutionMode.ROOT_CHROOT -> RootChrootEngine(this, activePort)
+                ExecutionMode.PROOT -> ProotEngine(this, activePort)
+            }
+            fallbackEngine.stop { line -> appendLog(line) }
+        }
         engine = null
         updateState(DaemonState.STOPPED, "Stopped")
     }
@@ -251,6 +297,36 @@ class McsoaDaemonService : Service() {
             }
         } catch (_: Exception) {
             // Backend already down or unreachable
+        }
+    }
+
+    private data class HealthInfo(val version: String, val stale: Boolean)
+
+    private fun fetchHealthInfo(url: String): HealthInfo? {
+        return try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 1200
+            conn.readTimeout = 1200
+            if (conn.responseCode != 200) return null
+            val body = conn.inputStream.bufferedReader().readText()
+            val json = JSONObject(body)
+            HealthInfo(
+                version = json.optString("version", "unknown"),
+                stale = json.optBoolean("stale", false)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun requestBackendShutdown(port: Int) {
+        try {
+            val conn = URL("http://127.0.0.1:$port/api/internal/shutdown").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 1500
+            conn.readTimeout = 1500
+            conn.responseCode
+        } catch (_: Exception) {
         }
     }
 

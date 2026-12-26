@@ -54,14 +54,21 @@ function readCoreVersion(): string {
   return 'dev';
 }
 
+// Capture the Core version loaded into RAM at process boot so wrappers can detect
+// stale lingering processes after a Core OTA update.
+const BOOT_CORE_VERSION = readCoreVersion();
+
 app.get('/api/health', (c) => {
   const servers = serverManager.listServerViews();
   const runningServers = servers.filter(
     (s) => s.status === 'online' || s.status === 'starting' || s.status === 'stopping'
   ).length;
+  const diskVersion = readCoreVersion();
   return c.json({
     ok: true,
-    version: readCoreVersion(),
+    version: BOOT_CORE_VERSION,
+    diskVersion,
+    stale: BOOT_CORE_VERSION !== diskVersion,
     runtime: getRuntimeLabel(),
     uptime: process.uptime(),
     runningServers,
@@ -217,13 +224,23 @@ async function startServer(): Promise<void> {
       port: PORT,
       fetch(req, server) {
         const clientIp = server.requestIP?.(req)?.address;
+        const url = new URL(req.url);
+        if (req.method === 'POST' && url.pathname === '/api/internal/shutdown') {
+          if (!isLoopbackIp(clientIp)) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          setTimeout(() => void shutdown('LOOPBACK_API'), 80);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (!isLanAccessAllowed() && !isLoopbackIp(clientIp)) {
           return new Response(
             'MCSOA Dashboard LAN access is disabled on this device. Enable "Allow LAN Dashboard Access" in MCSOA -> Access.',
             { status: 403, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }
           );
         }
-        const url = new URL(req.url);
         if (url.pathname === '/ws') {
           if (server.upgrade(req)) {
             return undefined;
@@ -279,6 +296,17 @@ async function startServer(): Promise<void> {
       fetch: (req, env) => {
         const incoming = (env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming;
         const clientIp = incoming?.socket?.remoteAddress;
+        const url = new URL(req.url);
+        if (req.method === 'POST' && url.pathname === '/api/internal/shutdown') {
+          if (!isLoopbackIp(clientIp)) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          setTimeout(() => void shutdown('LOOPBACK_API'), 80);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (!isLanAccessAllowed() && !isLoopbackIp(clientIp)) {
           return new Response(
             'MCSOA Dashboard LAN access is disabled on this device. Enable "Allow LAN Dashboard Access" in MCSOA -> Access.',

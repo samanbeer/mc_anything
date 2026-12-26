@@ -70,8 +70,10 @@ final class UpdateManager: ObservableObject {
     func checkAndSyncCoreIfNeeded(runningServersCount: Int) async -> Bool {
         lastError = nil
         do {
-            var req = URLRequest(url: Self.manifestURL)
+            let bust = URL(string: "\(Self.manifestURL.absoluteString)?t=\(Int(Date().timeIntervalSince1970))") ?? Self.manifestURL
+            var req = URLRequest(url: bust)
             req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
             req.timeoutInterval = 20
 
             let (data, response) = try await URLSession.shared.data(for: req)
