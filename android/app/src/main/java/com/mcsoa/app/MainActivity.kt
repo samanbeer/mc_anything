@@ -15,6 +15,8 @@ import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -981,7 +983,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun dirSizeSafe(root: File, excludePaths: Set<String> = emptySet()): Long {
+    @Volatile
+    private var cachedStorageJson: String? = null
+    @Volatile
+    private var cachedStorageAtMs: Long = 0L
+    @Volatile
+    private var storageScanRunning: Boolean = false
+
+    private fun dirSizeFast(root: File, excludePaths: Set<String> = emptySet()): Long {
         if (!root.exists()) return 0L
         var total = 0L
         val stack = ArrayDeque<File>()
@@ -992,23 +1001,43 @@ class MainActivity : AppCompatActivity() {
             val cur = stack.removeLast()
             val abs = cur.absolutePath
             if (abs in excludePaths) continue
-            // Never descend into chroot virtual mounts (/proc, /sys, /dev)
             if (cur.parent == rootfsAbs && cur.name in skipDirs) continue
-            // Skip symlinks to avoid double-counting or escaping rootfs
-            val isSymlink = try {
-                cur.absoluteFile.canonicalPath != cur.absoluteFile.path &&
-                    cur.parentFile?.canonicalPath?.let { "$it/${cur.name}" != cur.canonicalPath } == true
+            val st = try {
+                Os.lstat(abs)
             } catch (_: Exception) {
-                true
+                continue
             }
-            if (isSymlink) continue
-            if (cur.isFile) {
-                total += cur.length()
-            } else if (cur.isDirectory) {
+            if (OsConstants.S_ISLNK(st.st_mode)) continue
+            if (OsConstants.S_ISREG(st.st_mode)) {
+                total += st.st_size
+            } else if (OsConstants.S_ISDIR(st.st_mode)) {
                 cur.listFiles()?.forEach { child -> stack.add(child) }
             }
         }
         return total
+    }
+
+    private fun computeAndroidStorageJson(): String {
+        val statFs = StatFs(filesDir.absolutePath)
+        val systemTotalBytes = statFs.totalBytes
+        val systemFreeBytes = statFs.availableBytes
+
+        val rootfsDir = AppConfig.rootfsDir(this)
+        val mcsoaDataDir = File(AppConfig.mcsoaAppDir(this), "data")
+        // Single-pass: rootfs outside data/ + data/ + cacheDir (no double scanning!)
+        val rootfsBytes = dirSizeFast(rootfsDir, excludePaths = setOf(mcsoaDataDir.absolutePath))
+        val dataBytes = dirSizeFast(mcsoaDataDir)
+        val cacheBytes = dirSizeFast(cacheDir)
+        val mcsoaTotalBytes = rootfsBytes + dataBytes + cacheBytes
+
+        return JSONObject().apply {
+            put("systemTotalBytes", systemTotalBytes)
+            put("systemFreeBytes", systemFreeBytes)
+            put("mcsoaTotalBytes", mcsoaTotalBytes)
+            put("rootfsBytes", rootfsBytes)
+            put("cacheBytes", cacheBytes)
+            put("scanning", false)
+        }.toString()
     }
 
     inner class McsoaAndroidBridge {
@@ -1041,28 +1070,23 @@ class MainActivity : AppCompatActivity() {
                 false
             }
 
+            // Instant (< 1ms) StatFs + cached breakdown; heavy directory walk runs asynchronously on IO thread
             val statFs = StatFs(filesDir.absolutePath)
-            val systemTotalBytes = statFs.totalBytes
-            val systemFreeBytes = statFs.availableBytes
-
-            val rootfsDir = AppConfig.rootfsDir(this@MainActivity)
-            val mcsoaDataDir = File(AppConfig.mcsoaAppDir(this@MainActivity), "data")
-            val rootfsBytes = dirSizeSafe(rootfsDir, excludePaths = setOf(mcsoaDataDir.absolutePath))
-            val cacheBytes = dirSizeSafe(cacheDir)
-            val mcsoaTotalBytes = dirSizeSafe(filesDir) + cacheBytes
+            val cached = cachedStorageJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val storage = JSONObject().apply {
+                put("systemTotalBytes", statFs.totalBytes)
+                put("systemFreeBytes", statFs.availableBytes)
+                put("mcsoaTotalBytes", cached?.optLong("mcsoaTotalBytes", -1L) ?: -1L)
+                put("rootfsBytes", cached?.optLong("rootfsBytes", -1L) ?: -1L)
+                put("cacheBytes", cached?.optLong("cacheBytes", -1L) ?: -1L)
+                put("scanning", cached == null)
+            }
 
             val perms = JSONObject().apply {
                 put("notifications", notifAllowed)
                 put("batteryOptimization", batteryAllowed)
                 put("installUnknownApps", installUnknownAllowed)
                 put("rootAccess", rootGranted)
-            }
-            val storage = JSONObject().apply {
-                put("systemTotalBytes", systemTotalBytes)
-                put("systemFreeBytes", systemFreeBytes)
-                put("mcsoaTotalBytes", mcsoaTotalBytes)
-                put("rootfsBytes", rootfsBytes)
-                put("cacheBytes", cacheBytes)
             }
             return JSONObject().apply {
                 put("appVersion", BuildConfig.VERSION_NAME)
@@ -1074,6 +1098,38 @@ class MainActivity : AppCompatActivity() {
                 put("permissions", perms)
                 put("storage", storage)
             }.toString()
+        }
+
+        @JavascriptInterface
+        fun requestStorageScan(force: Boolean) {
+            val now = System.currentTimeMillis()
+            val cached = cachedStorageJson
+            if (!force && cached != null && now - cachedStorageAtMs < 60_000L) {
+                runOnUiThread {
+                    webView?.evaluateJavascript(
+                        "window.__mcsoaOnStorageReady && window.__mcsoaOnStorageReady($cached)",
+                        null
+                    )
+                }
+                return
+            }
+            if (storageScanRunning) return
+            storageScanRunning = true
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val json = computeAndroidStorageJson()
+                    cachedStorageJson = json
+                    cachedStorageAtMs = System.currentTimeMillis()
+                    runOnUiThread {
+                        webView?.evaluateJavascript(
+                            "window.__mcsoaOnStorageReady && window.__mcsoaOnStorageReady($json)",
+                            null
+                        )
+                    }
+                } finally {
+                    storageScanRunning = false
+                }
+            }
         }
 
         @JavascriptInterface
@@ -1154,7 +1210,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun clearAndroidCache(): String {
-            val before = dirSizeSafe(cacheDir)
+            val before = dirSizeFast(cacheDir)
             // Clean downloaded update archives and cache files; preserve active proot_tmp if in use
             File(cacheDir, "updates").deleteRecursively()
             cacheDir.listFiles()?.forEach { f ->
@@ -1171,8 +1227,10 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 runCatching { webView?.clearCache(true) }
             }
-            val after = dirSizeSafe(cacheDir)
+            val after = dirSizeFast(cacheDir)
             val freed = (before - after).coerceAtLeast(0L)
+            cachedStorageJson = null
+            cachedStorageAtMs = 0L
             return JSONObject().apply {
                 put("ok", true)
                 put("freedBytes", freed)

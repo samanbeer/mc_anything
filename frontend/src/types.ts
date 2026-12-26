@@ -299,12 +299,14 @@ export interface AndroidAppInfo {
     mcsoaTotalBytes: number;
     rootfsBytes: number;
     cacheBytes: number;
+    scanning?: boolean;
   };
 }
 
 export interface McsoaAndroidBridgeApi {
   isAndroidApp(): boolean;
   getAppInfoJson(): string;
+  requestStorageScan?(force: boolean): void;
   requestPermission(type: 'notifications' | 'battery' | 'install_unknown' | 'root'): void;
   switchExecutionMode(): void;
   checkForUpdates(): void;
@@ -317,6 +319,7 @@ export interface McsoaAndroidBridgeApi {
 declare global {
   interface Window {
     McsoaAndroid?: McsoaAndroidBridgeApi;
+    __mcsoaOnStorageReady?: (storage: AndroidAppInfo['storage']) => void;
   }
 }
 

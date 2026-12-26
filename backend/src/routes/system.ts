@@ -102,7 +102,20 @@ systemRoutes.put('/telemetry-settings', async (c) => {
   return c.json({ enabled });
 });
 
+let cachedStoragePayload: Record<string, unknown> | null = null;
+let cachedStorageAt = 0;
+const STORAGE_CACHE_TTL_MS = 25_000;
+
+function invalidateStorageCache(): void {
+  cachedStoragePayload = null;
+  cachedStorageAt = 0;
+}
+
 systemRoutes.get('/storage', (c) => {
+  const force = c.req.query('refresh') === '1';
+  if (!force && cachedStoragePayload && Date.now() - cachedStorageAt < STORAGE_CACHE_TTL_MS) {
+    return c.json(cachedStoragePayload);
+  }
   const serverViews = serverManager.listServerViews();
   const serverNameById = new Map(serverViews.map((s) => [s.id, s.name]));
 
@@ -198,7 +211,7 @@ systemRoutes.get('/storage', (c) => {
   const serversBytes = servers.reduce((acc, s) => acc + s.bytes, 0);
   const backupsBytes = backups.reduce((acc, b) => acc + b.bytes, 0);
 
-  return c.json({
+  const payload = {
     runtimes,
     servers,
     backups,
@@ -207,7 +220,10 @@ systemRoutes.get('/storage', (c) => {
     backupsBytes,
     cacheBytes,
     totalDataBytes: runtimesBytes + serversBytes + backupsBytes + cacheBytes,
-  });
+  };
+  cachedStoragePayload = payload;
+  cachedStorageAt = Date.now();
+  return c.json(payload);
 });
 
 systemRoutes.delete('/storage/runtime/:name', (c) => {
@@ -242,6 +258,7 @@ systemRoutes.delete('/storage/runtime/:name', (c) => {
   }
 
   fs.rmSync(target, { recursive: true, force: true });
+  invalidateStorageCache();
   return c.json({ ok: true });
 });
 
@@ -257,6 +274,7 @@ systemRoutes.delete('/storage/backup/:serverId/:filename', (c) => {
     return c.json({ error: 'Backup not found' }, 404);
   }
   fs.rmSync(target, { force: true });
+  invalidateStorageCache();
   return c.json({ ok: true });
 });
 
@@ -270,5 +288,6 @@ systemRoutes.post('/storage/clear-cache', (c) => {
       // ignore locked files
     }
   }
+  invalidateStorageCache();
   return c.json({ ok: true, freedBytes });
 });

@@ -41,9 +41,16 @@ function formatBytes(bytes: number): string {
 
 export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
   const bridge = typeof window !== 'undefined' ? window.McsoaAndroid : undefined;
-  const [appInfo, setAppInfo] = useState<AndroidAppInfo | null>(null);
+  const [appInfo, setAppInfo] = useState<AndroidAppInfo | null>(() => {
+    if (!bridge) return null;
+    try {
+      return JSON.parse(bridge.getAppInfoJson()) as AndroidAppInfo;
+    } catch {
+      return null;
+    }
+  });
   const [storage, setStorage] = useState<StorageBreakdown | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,13 +59,32 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
     'runtimes' | 'servers' | 'backups' | null
   >(null);
 
-  const refreshAll = useCallback(async () => {
-    setError(null);
+  const refreshQuickInfo = useCallback(() => {
+    if (!bridge) return;
     try {
-      if (bridge) {
-        const raw = bridge.getAppInfoJson();
-        setAppInfo(JSON.parse(raw) as AndroidAppInfo);
-      }
+      const next = JSON.parse(bridge.getAppInfoJson()) as AndroidAppInfo;
+      setAppInfo((prev) => ({
+        ...next,
+        storage:
+          next.storage.mcsoaTotalBytes < 0 && prev && prev.storage.mcsoaTotalBytes >= 0
+            ? {
+                ...prev.storage,
+                systemTotalBytes: next.storage.systemTotalBytes,
+                systemFreeBytes: next.storage.systemFreeBytes,
+              }
+            : next.storage,
+      }));
+    } catch {
+      // ignore
+    }
+  }, [bridge]);
+
+  const refreshAll = useCallback(async (forceScan = false) => {
+    setError(null);
+    setLoading(true);
+    refreshQuickInfo();
+    try {
+      bridge?.requestStorageScan?.(forceScan);
       const st = await api.getStorageBreakdown();
       setStorage(st);
     } catch (err) {
@@ -66,18 +92,23 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [bridge]);
+  }, [bridge, refreshQuickInfo]);
 
   useEffect(() => {
-    void refreshAll();
-    const onFocus = () => void refreshAll();
+    window.__mcsoaOnStorageReady = (nextStorage) => {
+      setAppInfo((prev) => (prev ? { ...prev, storage: nextStorage } : prev));
+    };
+    void refreshAll(false);
+    // On focus (e.g. returning from Android permission settings), only refresh fast metadata (< 3ms)
+    const onFocus = () => refreshQuickInfo();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
+      delete window.__mcsoaOnStorageReady;
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [refreshAll]);
+  }, [refreshAll, refreshQuickInfo]);
 
   const handleClearCache = async () => {
     setBusyKey('cache');
@@ -94,7 +125,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
         freed += androidRes.freedBytes ?? 0;
       }
       setMessage(`Cache cleared — freed ${formatBytes(freed)}.`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -116,7 +147,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
     try {
       await api.deleteJavaRuntime(name);
       setMessage(`Removed ${label}.`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -139,7 +170,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
       await api.deleteServer(id);
       onServerDeleted(id);
       setMessage(`Deleted server "${name}".`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -158,7 +189,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
     try {
       await api.deleteStorageBackup(serverId, filename);
       setMessage(`Deleted backup "${filename}".`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -169,15 +200,21 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
   const systemTotal = appInfo?.storage.systemTotalBytes ?? 0;
   const systemFree = appInfo?.storage.systemFreeBytes ?? 0;
   const systemUsed = Math.max(0, systemTotal - systemFree);
-  const mcsoaBytes = appInfo?.storage.mcsoaTotalBytes ?? storage?.totalDataBytes ?? 0;
+  const isScanningAndroidStorage =
+    Boolean(appInfo) && (appInfo!.storage.mcsoaTotalBytes < 0 || appInfo!.storage.scanning);
+  const mcsoaBytes =
+    appInfo && appInfo.storage.mcsoaTotalBytes >= 0
+      ? appInfo.storage.mcsoaTotalBytes
+      : storage?.totalDataBytes ?? 0;
   const otherUsed = Math.max(0, systemUsed - mcsoaBytes);
   const otherPct = systemTotal > 0 ? Math.min(100, (otherUsed / systemTotal) * 100) : 0;
   const mcsoaPct =
     systemTotal > 0
       ? Math.min(100 - otherPct, Math.max(mcsoaBytes > 0 ? 1.5 : 0, (mcsoaBytes / systemTotal) * 100))
       : 0;
-  const totalCacheBytes =
-    (appInfo?.storage.cacheBytes ?? 0) + (storage?.cacheBytes ?? 0);
+  const androidCacheBytes =
+    appInfo && appInfo.storage.cacheBytes >= 0 ? appInfo.storage.cacheBytes : 0;
+  const totalCacheBytes = androidCacheBytes + (storage?.cacheBytes ?? 0);
 
   return (
     <div className="page-container">
@@ -193,7 +230,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
         <button
           type="button"
           className="btn-green"
-          onClick={() => void refreshAll()}
+          onClick={() => void refreshAll(true)}
           disabled={loading}
         >
           <RefreshCw size={14} className={loading ? 'spin' : ''} />
@@ -238,7 +275,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
             </div>
             <div style={{ textAlign: 'right' }}>
               <div style={{ fontSize: 18, fontWeight: 800, color: '#26b832' }}>
-                {formatBytes(mcsoaBytes)}
+                {isScanningAndroidStorage ? 'Calculating...' : formatBytes(mcsoaBytes)}
               </div>
               <div style={{ fontSize: 11.5, color: '#6b7280', fontWeight: 600 }}>
                 Used by MCSOA
@@ -569,7 +606,7 @@ export function AppSettingsPage({ onServerDeleted }: AppSettingsPageProps) {
                 </div>
               </div>
               <strong style={{ fontSize: 14, color: '#5d6673' }}>
-                {formatBytes(appInfo.storage.rootfsBytes)}
+                {appInfo.storage.rootfsBytes >= 0 ? formatBytes(appInfo.storage.rootfsBytes) : 'Calculating...'}
               </strong>
             </div>
           )}
