@@ -548,7 +548,9 @@ class MainActivity : AppCompatActivity() {
                 coreUpdateAvailable = effectiveCore
             )
             pendingUpdate = filteredResult
+            val isCombined = filteredResult.apkUpdateAvailable && filteredResult.coreUpdateAvailable
             val label = when {
+                isCombined -> "MCSOA Update v${filteredResult.manifest.apkVersionName} (App + Core) available"
                 filteredResult.apkUpdateAvailable -> "New MCSOA App v${filteredResult.manifest.apkVersionName} available"
                 else -> "MCSOA Core ${filteredResult.manifest.coreVersion} available"
             }
@@ -568,12 +570,19 @@ class MainActivity : AppCompatActivity() {
     private fun showUpdateDialog(result: UpdateCheckResult) {
         val m = result.manifest
         val isApk = result.apkUpdateAvailable
-        val title = if (isApk) {
-            "App Update v${m.apkVersionName}"
-        } else {
-            "MCSOA Update (${m.coreVersion})"
+        val isCore = result.coreUpdateAvailable
+        val isCombined = isApk && isCore
+
+        val title = when {
+            isCombined -> "MCSOA Update v${m.apkVersionName}"
+            isApk -> "App Update v${m.apkVersionName}"
+            else -> "MCSOA Update (${m.coreVersion})"
         }
-        val notes = if (isApk) m.apkChangelog else m.coreChangelog
+        val notes = when {
+            isCombined -> "App v${m.apkVersionName}:\n${m.apkChangelog}\n\nCore (${m.coreVersion}):\n${m.coreChangelog}"
+            isApk -> m.apkChangelog
+            else -> m.coreChangelog
+        }
         val serverWarn = if (result.runningServers > 0) {
             "\n\n⚠ ${result.runningServers} Minecraft server(s) are currently running. Updating will safely save and restart them."
         } else {
@@ -581,6 +590,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val actionLabel = when {
+            isCombined && result.runningServers > 0 -> "Restart & Update All"
+            isCombined -> "Update All Now"
             isApk -> "Download & Install APK"
             result.runningServers > 0 -> "Restart & Update"
             else -> "Update Now"
@@ -590,25 +601,76 @@ class MainActivity : AppCompatActivity() {
             .setTitle(title)
             .setMessage("What's New:\n$notes$serverWarn")
             .setPositiveButton(actionLabel) { _, _ ->
-                if (isApk) {
-                    performApkUpdate(result)
-                } else {
-                    performCoreOtaUpdate(result)
+                when {
+                    isCombined -> performCombinedUpdate(result)
+                    isApk -> performApkUpdate(result)
+                    else -> performCoreOtaUpdate(result)
                 }
             }
             .setNeutralButton("Skip version") { _, _ ->
                 val cfg = AppConfig.load(this)
-                val updated = if (isApk) {
-                    cfg.copy(skippedApkVersionCode = m.apkVersionCode)
-                } else {
-                    cfg.copy(skippedCoreVersion = m.coreVersion)
-                }
+                val updated = cfg.copy(
+                    skippedApkVersionCode = if (isApk) m.apkVersionCode else cfg.skippedApkVersionCode,
+                    skippedCoreVersion = if (isCore) m.coreVersion else cfg.skippedCoreVersion
+                )
                 AppConfig.save(this, updated)
                 updateBanner.visibility = View.GONE
                 pendingUpdate = null
             }
             .setNegativeButton("Later", null)
             .show()
+    }
+
+    private fun performCombinedUpdate(result: UpdateCheckResult) {
+        isApplyingCoreUpdate = true
+        updateBanner.visibility = View.GONE
+        destroyWebViewToFreeRam()
+        showLoadingOverlay("[1/2] Preparing Core & App update...", indeterminate = false)
+
+        scope.launch {
+            try {
+                stopDaemonService()
+                var waitedMs = 0
+                while (currentDaemonState != DaemonState.STOPPED && waitedMs < 15_000) {
+                    delay(250)
+                    waitedMs += 250
+                }
+                delay(300)
+
+                // Step 1/2: Apply Core OTA bundle to disk first so the newly installed APK boots directly on the latest Core
+                withContext(Dispatchers.IO) {
+                    UpdateManager.applyCoreUpdate(this@MainActivity, result.manifest) { pct, msg ->
+                        runOnUiThread {
+                            progressBar.isIndeterminate = false
+                            progressBar.progress = (pct * 0.45).toInt().coerceIn(0, 45)
+                            tvStatus.text = "[1/2] $msg"
+                        }
+                    }
+                }
+
+                // Step 2/2: Download & install native APK
+                val installedSilently = withContext(Dispatchers.IO) {
+                    UpdateManager.downloadAndInstallApk(this@MainActivity, result.manifest) { pct, msg ->
+                        runOnUiThread {
+                            progressBar.isIndeterminate = false
+                            progressBar.progress = (45 + (pct * 0.55).toInt()).coerceIn(45, 100)
+                            tvStatus.text = "[2/2] $msg"
+                        }
+                    }
+                }
+
+                pendingUpdate = null
+                isApplyingCoreUpdate = false
+                if (installedSilently) {
+                    showLoadingOverlay("Starting updated MCSOA...", indeterminate = true)
+                    startDaemonService()
+                }
+            } catch (e: Exception) {
+                isApplyingCoreUpdate = false
+                Toast.makeText(this@MainActivity, "Combined update failed: ${e.message}", Toast.LENGTH_LONG).show()
+                startDaemonService()
+            }
+        }
     }
 
     private fun performCoreOtaUpdate(result: UpdateCheckResult) {
