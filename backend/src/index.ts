@@ -194,6 +194,27 @@ startTelemetryHeartbeat(readCoreVersion);
 // Probe system Java on startup (non-blocking)
 void detectSystemJava();
 
+function buildInternalStatusPayload() {
+  const stats = getSystemStats();
+  const servers = serverManager.listServerViews().map((s) => ({
+    id: s.id,
+    name: s.name,
+    status: s.status,
+    playersOnline: s.playersOnline,
+    playersMax: s.playersMax,
+    memoryMb: s.memoryMb,
+    memoryUsedMb: s.memoryUsedMb,
+    startedAt: s.startedAt,
+  }));
+  return {
+    ok: true,
+    cpuPercent: stats.cpuPercent,
+    memUsedMb: stats.memUsedMb,
+    memTotalMb: stats.memTotalMb,
+    servers,
+  };
+}
+
 async function startServer(): Promise<void> {
   const bunGlobal = (
     globalThis as unknown as {
@@ -225,6 +246,15 @@ async function startServer(): Promise<void> {
       fetch(req, server) {
         const clientIp = server.requestIP?.(req)?.address;
         const url = new URL(req.url);
+        if (req.method === 'GET' && url.pathname === '/api/internal/status') {
+          if (!isLoopbackIp(clientIp)) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          return new Response(JSON.stringify(buildInternalStatusPayload()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          });
+        }
         if (req.method === 'POST' && url.pathname === '/api/internal/shutdown') {
           if (!isLoopbackIp(clientIp)) {
             return new Response('Forbidden', { status: 403 });
@@ -297,6 +327,15 @@ async function startServer(): Promise<void> {
         const incoming = (env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming;
         const clientIp = incoming?.socket?.remoteAddress;
         const url = new URL(req.url);
+        if (req.method === 'GET' && url.pathname === '/api/internal/status') {
+          if (!isLoopbackIp(clientIp)) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          return new Response(JSON.stringify(buildInternalStatusPayload()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          });
+        }
         if (req.method === 'POST' && url.pathname === '/api/internal/shutdown') {
           if (!isLoopbackIp(clientIp)) {
             return new Response('Forbidden', { status: 403 });

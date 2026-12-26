@@ -62,6 +62,10 @@ class McsoaDaemonService : Service() {
     private var activeMode: ExecutionMode = ExecutionMode.PROOT
     @Volatile
     private var activePort: Int = 3000
+    @Volatile
+    private var lastNotifTitle: String? = null
+    @Volatile
+    private var lastNotifText: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -138,6 +142,10 @@ class McsoaDaemonService : Service() {
                 val lanIp = detectLanIp() ?: "127.0.0.1"
                 appendLog("=== Attached to running MCSOA instance (${runningHealth.version}) on port $activePort ===")
                 updateState(DaemonState.RUNNING, "Online at http://$lanIp:$activePort")
+                updateNotification(
+                    title = "MCSOA • Running",
+                    text = "Panel ready on port $activePort"
+                )
                 startLiveStatsNotificationLoop()
                 return
             }
@@ -186,6 +194,10 @@ class McsoaDaemonService : Service() {
                 if (probeHealth(healthUrl)) {
                     val lanIp = detectLanIp() ?: "127.0.0.1"
                     updateState(DaemonState.RUNNING, "Online at http://$lanIp:$activePort")
+                    updateNotification(
+                        title = "MCSOA • Running",
+                        text = "Panel ready on port $activePort"
+                    )
                     startLiveStatsNotificationLoop()
                     return@launch
                 }
@@ -382,7 +394,10 @@ class McsoaDaemonService : Service() {
     }
 
     private fun startForegroundNow(text: String) {
-        val notification = buildNotification(text)
+        val title = "MCSOA is running"
+        lastNotifTitle = title
+        lastNotifText = text
+        val notification = buildNotification(text, title)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIF_ID,
@@ -404,35 +419,83 @@ class McsoaDaemonService : Service() {
                     refreshLiveStatsNotification()
                 } catch (_: Exception) {
                 }
-                delay(10_000)
+                delay(5_000)
             }
         }
     }
 
     private fun refreshLiveStatsNotification() {
-        val serversJson = httpGetText("http://127.0.0.1:$activePort/api/servers") ?: return
-        val systemJson = httpGetText("http://127.0.0.1:$activePort/api/system")
+        var arr: JSONArray? = null
+        var cpuPct = 0
+        var sysRamPct = 0
 
-        val arr = if (serversJson.trimStart().startsWith("{")) {
-            JSONObject(serversJson).optJSONArray("servers") ?: JSONArray()
+        // Prefer loopback-only /api/internal/status (works even when dashboard login is enabled)
+        val internalJson = httpGetText("http://127.0.0.1:$activePort/api/internal/status")
+        if (internalJson != null) {
+            runCatching {
+                val obj = JSONObject(internalJson)
+                arr = obj.optJSONArray("servers") ?: JSONArray()
+                cpuPct = obj.optDouble("cpuPercent", 0.0).toInt().coerceIn(0, 100)
+                val used = obj.optDouble("memUsedMb", 0.0)
+                val total = obj.optDouble("memTotalMb", 0.0)
+                if (total > 0) sysRamPct = ((used / total) * 100.0).toInt().coerceIn(0, 100)
+            }
         } else {
-            JSONArray(serversJson)
+            // Fallback for older Core versions before /api/internal/status existed
+            val serversJson = httpGetText("http://127.0.0.1:$activePort/api/servers")
+            if (serversJson != null) {
+                arr = if (serversJson.trimStart().startsWith("{")) {
+                    JSONObject(serversJson).optJSONArray("servers") ?: JSONArray()
+                } else {
+                    JSONArray(serversJson)
+                }
+                val systemJson = httpGetText("http://127.0.0.1:$activePort/api/system")
+                if (systemJson != null) {
+                    runCatching {
+                        val sys = JSONObject(systemJson)
+                        cpuPct = sys.optDouble("cpuPercent", 0.0).toInt().coerceIn(0, 100)
+                        val used = sys.optDouble("memUsedMb", 0.0)
+                        val total = sys.optDouble("memTotalMb", 0.0)
+                        if (total > 0) sysRamPct = ((used / total) * 100.0).toInt().coerceIn(0, 100)
+                    }
+                }
+            }
+        }
+
+        val servers = arr
+        if (servers == null) {
+            updateNotification(
+                title = "MCSOA • Running",
+                text = "Panel ready on port $activePort • Tap Open"
+            )
+            return
         }
 
         val upServers = mutableListOf<JSONObject>()
-        for (i in 0 until arr.length()) {
-            val srv = arr.getJSONObject(i)
-            val st = srv.optString("status")
-            if (st == "online" || st == "starting") {
-                upServers.add(srv)
+        val busyServers = mutableListOf<JSONObject>()
+        for (i in 0 until servers.length()) {
+            val srv = servers.getJSONObject(i)
+            when (srv.optString("status")) {
+                "online", "starting" -> upServers.add(srv)
+                "installing", "stopping" -> busyServers.add(srv)
             }
         }
 
         if (upServers.isEmpty()) {
-            updateNotification(
-                title = "MCSOA • No server running",
-                text = "Idle • Tap Open to start a server"
-            )
+            if (busyServers.isNotEmpty()) {
+                val first = busyServers[0]
+                val name = first.optString("name", "Server")
+                val st = first.optString("status").replaceFirstChar { it.uppercase() }
+                updateNotification(
+                    title = "$name • $st",
+                    text = "CPU $cpuPct% • RAM $sysRamPct% • Tap Open for progress"
+                )
+            } else {
+                updateNotification(
+                    title = "MCSOA • No server running",
+                    text = "Idle • Tap Open to start a server"
+                )
+            }
             return
         }
 
@@ -455,18 +518,6 @@ class McsoaDaemonService : Service() {
                 }
             }
             serverMemLimitMb += srv.optInt("memoryMb", 0)
-        }
-
-        var cpuPct = 0
-        var sysRamPct = 0
-        if (systemJson != null) {
-            runCatching {
-                val sys = JSONObject(systemJson)
-                cpuPct = sys.optDouble("cpuPercent", 0.0).toInt().coerceIn(0, 100)
-                val used = sys.optDouble("memUsedMb", 0.0)
-                val total = sys.optDouble("memTotalMb", 0.0)
-                if (total > 0) sysRamPct = ((used / total) * 100.0).toInt().coerceIn(0, 100)
-            }
         }
 
         val ramPct = if (serverMemUsedMb >= 0 && serverMemLimitMb > 0) {
@@ -511,14 +562,20 @@ class McsoaDaemonService : Service() {
         val days = totalSec / 86400
         val hours = (totalSec % 86400) / 3600
         val mins = (totalSec % 3600) / 60
+        val secs = totalSec % 60
         return when {
             days > 0 -> "${days}d ${hours}h"
             hours > 0 -> "${hours}h ${mins}m"
-            else -> "${mins}m"
+            mins > 0 -> "${mins}m"
+            else -> "${secs}s"
         }
     }
 
     private fun updateNotification(text: String, title: String = "MCSOA is running") {
+        // Avoid redundant silent notify calls when nothing changed (especially while idle)
+        if (title == lastNotifTitle && text == lastNotifText) return
+        lastNotifTitle = title
+        lastNotifText = text
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification(text, title))
     }
@@ -546,7 +603,10 @@ class McsoaDaemonService : Service() {
             .setContentText(contentText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setOngoing(true)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, "Open", openPending)
             .addAction(0, "Stop", stopPending)
@@ -561,6 +621,10 @@ class McsoaDaemonService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Keeps your Minecraft server running in the background"
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                setShowBadge(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
