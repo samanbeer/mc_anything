@@ -85,6 +85,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateBanner: LinearLayout
     private lateinit var updateBannerText: TextView
     private lateinit var updateBannerAction: TextView
+    private lateinit var updateOverlay: LinearLayout
+    private lateinit var tvUpdateBadge: TextView
+    private lateinit var tvUpdateTitle: TextView
+    private lateinit var tvUpdateStatus: TextView
+    private lateinit var tvUpdatePercent: TextView
+    private lateinit var updateProgressBar: ProgressBar
 
     private var webView: WebView? = null
     private var lastLoadedUrl: String? = null
@@ -185,6 +191,12 @@ class MainActivity : AppCompatActivity() {
         updateBanner = findViewById(R.id.updateBanner)
         updateBannerText = findViewById(R.id.updateBannerText)
         updateBannerAction = findViewById(R.id.updateBannerAction)
+        updateOverlay = findViewById(R.id.updateOverlay)
+        tvUpdateBadge = findViewById(R.id.tvUpdateBadge)
+        tvUpdateTitle = findViewById(R.id.tvUpdateTitle)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+        tvUpdatePercent = findViewById(R.id.tvUpdatePercent)
+        updateProgressBar = findViewById(R.id.updateProgressBar)
 
         btnRetryStart.setOnClickListener {
             showLoadingOverlay("Starting MCSOA...", indeterminate = true)
@@ -589,13 +601,7 @@ class MainActivity : AppCompatActivity() {
             "\n\nYour worlds, plugins, and server data are preserved."
         }
 
-        val actionLabel = when {
-            isCombined && result.runningServers > 0 -> "Restart & Update All"
-            isCombined -> "Update All Now"
-            isApk -> "Download & Install APK"
-            result.runningServers > 0 -> "Restart & Update"
-            else -> "Update Now"
-        }
+        val actionLabel = "Update"
 
         AlertDialog.Builder(this)
             .setTitle(title)
@@ -621,11 +627,36 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showUpdateOverlay(
+        badge: String,
+        title: String,
+        status: String,
+        percent: Int = 0
+    ) {
+        updateOverlay.visibility = View.VISIBLE
+        tvUpdateBadge.text = badge
+        tvUpdateTitle.text = title
+        tvUpdateStatus.text = status
+        val clamped = percent.coerceIn(0, 100)
+        tvUpdatePercent.text = "$clamped%"
+        updateProgressBar.isIndeterminate = false
+        updateProgressBar.progress = clamped
+    }
+
+    private fun hideUpdateOverlay() {
+        updateOverlay.visibility = View.GONE
+    }
+
     private fun performCombinedUpdate(result: UpdateCheckResult) {
         isApplyingCoreUpdate = true
         updateBanner.visibility = View.GONE
         destroyWebViewToFreeRam()
-        showLoadingOverlay("[1/2] Preparing Core & App update...", indeterminate = false)
+        showUpdateOverlay(
+            badge = "STEP 1 OF 2 • CORE",
+            title = "Updating to v${result.manifest.apkVersionName}",
+            status = "Saving worlds & preparing update...",
+            percent = 2
+        )
 
         scope.launch {
             try {
@@ -641,9 +672,12 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     UpdateManager.applyCoreUpdate(this@MainActivity, result.manifest) { pct, msg ->
                         runOnUiThread {
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = (pct * 0.45).toInt().coerceIn(0, 45)
-                            tvStatus.text = "[1/2] $msg"
+                            showUpdateOverlay(
+                                badge = "STEP 1 OF 2 • CORE",
+                                title = "Updating to v${result.manifest.apkVersionName}",
+                                status = msg,
+                                percent = (pct * 0.45).toInt().coerceIn(0, 45)
+                            )
                         }
                     }
                 }
@@ -652,21 +686,26 @@ class MainActivity : AppCompatActivity() {
                 val installedSilently = withContext(Dispatchers.IO) {
                     UpdateManager.downloadAndInstallApk(this@MainActivity, result.manifest) { pct, msg ->
                         runOnUiThread {
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = (45 + (pct * 0.55).toInt()).coerceIn(45, 100)
-                            tvStatus.text = "[2/2] $msg"
+                            showUpdateOverlay(
+                                badge = "STEP 2 OF 2 • APP",
+                                title = "Updating to v${result.manifest.apkVersionName}",
+                                status = msg,
+                                percent = (45 + (pct * 0.55).toInt()).coerceIn(45, 100)
+                            )
                         }
                     }
                 }
 
                 pendingUpdate = null
                 isApplyingCoreUpdate = false
+                hideUpdateOverlay()
                 if (installedSilently) {
                     showLoadingOverlay("Starting updated MCSOA...", indeterminate = true)
                     startDaemonService()
                 }
             } catch (e: Exception) {
                 isApplyingCoreUpdate = false
+                hideUpdateOverlay()
                 Toast.makeText(this@MainActivity, "Combined update failed: ${e.message}", Toast.LENGTH_LONG).show()
                 startDaemonService()
             }
@@ -677,7 +716,12 @@ class MainActivity : AppCompatActivity() {
         isApplyingCoreUpdate = true
         updateBanner.visibility = View.GONE
         destroyWebViewToFreeRam()
-        showLoadingOverlay("Preparing MCSOA update...", indeterminate = false)
+        showUpdateOverlay(
+            badge = "MCSOA CORE UPDATE",
+            title = "Updating MCSOA",
+            status = "Saving worlds & preparing update...",
+            percent = 5
+        )
 
         scope.launch {
             try {
@@ -692,18 +736,23 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     UpdateManager.applyCoreUpdate(this@MainActivity, result.manifest) { pct, msg ->
                         runOnUiThread {
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = pct
-                            tvStatus.text = msg
+                            showUpdateOverlay(
+                                badge = "MCSOA CORE UPDATE",
+                                title = "Updating MCSOA",
+                                status = msg,
+                                percent = pct
+                            )
                         }
                     }
                 }
                 pendingUpdate = null
                 isApplyingCoreUpdate = false
+                hideUpdateOverlay()
                 showLoadingOverlay("Starting updated MCSOA...", indeterminate = true)
                 startDaemonService()
             } catch (e: Exception) {
                 isApplyingCoreUpdate = false
+                hideUpdateOverlay()
                 Toast.makeText(this@MainActivity, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
                 startDaemonService()
             }
@@ -711,19 +760,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun performApkUpdate(result: UpdateCheckResult) {
-        showLoadingOverlay("Downloading MCSOA APK...", indeterminate = false)
+        updateBanner.visibility = View.GONE
+        showUpdateOverlay(
+            badge = "MCSOA APP UPDATE",
+            title = "Updating to v${result.manifest.apkVersionName}",
+            status = "Downloading MCSOA APK...",
+            percent = 5
+        )
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     UpdateManager.downloadAndInstallApk(this@MainActivity, result.manifest) { pct, msg ->
                         runOnUiThread {
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = pct
-                            tvStatus.text = msg
+                            showUpdateOverlay(
+                                badge = "MCSOA APP UPDATE",
+                                title = "Updating to v${result.manifest.apkVersionName}",
+                                status = msg,
+                                percent = pct
+                            )
                         }
                     }
                 }
+                hideUpdateOverlay()
             } catch (e: Exception) {
+                hideUpdateOverlay()
                 Toast.makeText(this@MainActivity, "APK update failed: ${e.message}", Toast.LENGTH_LONG).show()
                 queryDaemonStatus()
             }
