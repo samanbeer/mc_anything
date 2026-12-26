@@ -20,12 +20,20 @@
         "https://raw.githubusercontent.com/samanbeer/MCSOA/main/docs/screenshots/software.png",
         "https://raw.githubusercontent.com/samanbeer/MCSOA/main/docs/screenshots/taskmanager.png"
       ],
-      "version": "0.1.4-beta",
-      "versionDate": "2026-12-25",
-      "versionDescription": "MCSOA iOS release v0.1.4-beta.",
-      "downloadURL": "https://github.com/samanbeer/MCSOA/releases/download/ipa-v0.1.4-beta/mcsoa-ios.ipa",
-      "size": 91753683,
+      "version": "0.1.5-beta",
+      "versionDate": "2026-12-26",
+      "versionDescription": "MCSOA iOS release v0.1.5-beta.",
+      "downloadURL": "https://github.com/samanbeer/MCSOA/releases/download/ipa-v0.1.5-beta/mcsoa-ios.ipa",
+      "size": 91755105,
       "versions": [
+        {
+          "version": "0.1.5-beta",
+          "date": "2026-12-26",
+          "localizedDescription": "MCSOA iOS release v0.1.5-beta.",
+          "downloadURL": "https://github.com/samanbeer/MCSOA/releases/download/ipa-v0.1.5-beta/mcsoa-ios.ipa",
+          "size": 91755105,
+          "minOSVersion": "15.0"
+        },
         {
           "version": "0.1.4-beta",
           "date": "2026-12-25",
