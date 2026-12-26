@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: core-latest-release
+  cancel-in-progress: false
+
 jobs:
   release-core:
     runs-on: ubuntu-latest
@@ -135,7 +139,7 @@ jobs:
 
           jq -n \
             --arg coreVersion "$CORE_VERSION" \
-            --arg coreUrl "https://github.com/${REPO}/releases/download/core-latest/mcsoa-core.tar.gz" \
+            --arg coreUrl "https://github.com/${REPO}/releases/download/core-latest/mcsoa-core.tar.gz?v=${CORE_VERSION}" \
             --arg coreSha256 "$CORE_SHA256" \
             --arg coreChangelog "$CORE_CHANGELOG" \
             --argjson apkVersionCode "$APK_VERSION_CODE" \
@@ -208,7 +212,9 @@ jobs:
           cat update-manifest.json
 
           if gh release view core-latest >/dev/null 2>&1; then
-            gh release upload core-latest mcsoa-core.tar.gz update-manifest.json --clobber
+            # Upload bundle BEFORE manifest so no client ever reads a manifest pointing to an older bundle
+            gh release upload core-latest mcsoa-core.tar.gz --clobber
+            gh release upload core-latest update-manifest.json --clobber
           else
             gh release create core-latest mcsoa-core.tar.gz update-manifest.json \
               --latest=false \
