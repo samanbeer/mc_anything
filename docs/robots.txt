@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://mcsoa.vercel.app/sitemap.xml
+Sitemap: https://www.mcsoa.party/sitemap.xml
